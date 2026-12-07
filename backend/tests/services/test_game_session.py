@@ -563,3 +563,42 @@ async def test_meta_mode_uses_meta_prompt():
 
     narrator.build_meta_prompt.assert_called_once()
     narrator.build_system_prompt.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled,cache_on,rewritten", [
+    (True, True, False), (True, False, False), (False, True, False), (True, True, True),
+])
+async def test_suggestions_share_the_narration_call(session, mock_narrator, monkeypatch,
+                                                   enabled, cache_on, rewritten):
+    prose = "Mara keeps the key."
+    choices = [{"action": "Wait outside.", "speech": ""}]
+    prompts = []
+
+    async def narrate(player_input, *parts, **kwargs):
+        prompts.append("".join(str(part) for part in parts[:-1]))
+        yield prose + "\n[SUGGESTIONS]" + json.dumps(choices)
+
+    monkeypatch.setenv("LUNAR_FEATURE_PROMPT_CACHE", str(int(cache_on)))
+    monkeypatch.setenv("LUNAR_FEATURE_NARRATOR_AUDIT", "1")
+    mock_narrator.stream_narrative = narrate
+    mock_narrator.stream_narrative_cached = narrate
+    session._async_side_effects = AsyncMock()
+    session._memory.render_permanent_context.return_value = ""
+    audited = "Mara leaves." if rewritten else prose
+    session._audit_narrative = AsyncMock(return_value=audited)
+
+    chunks = [chunk async for chunk in session._handle_narrative("Wait.", suggestions_enabled=enabled)]
+    assert len(prompts) == 1
+    assert ("[SUGGESTIONS]" in prompts[0]) == enabled
+    assert session._audit_narrative.await_args.args[0] == prose
+    assert chunks[0] == audited
+    assert session._history[-1]["content"] == audited
+    assert chunks[1:] == (["[SUGGESTIONS]" + json.dumps(choices)] if enabled and not rewritten else [])
+    mock_narrator._llm.complete.assert_not_called()
+
+
+def test_malformed_suggestions_leave_prose_intact():
+    from app.services.game_session import GameSession
+    prose = 'Mara points at the sign marked "[SUGGESTIONS]".'
+    assert GameSession._split_suggestions(prose + "\n[SUGGESTIONS][{") == (prose, [])

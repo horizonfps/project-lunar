@@ -887,33 +887,16 @@ class GameSession:
 
         return score
 
-    async def _generate_suggestions(self, narrative_text: str) -> list:
-        """Ask the model for three next-action options. Used by the streaming path,
-        where the narrator call returns prose only."""
-        if not narrative_text.strip():
-            return []
-        lang = "Brazilian Portuguese" if self.language == "pt-br" else "English"
-        setup = (self._character_setup_block or "").strip()
-        who = f"{setup}\n\n" if setup else ""
-        prompt = (
-            "You are helping a player decide what to do next in an interactive story.\n"
-            f"Write EXACTLY 3 options in {lang}, in the player's own voice, as a JSON array of\n"
-            '{"action": "<short third-person action>", "speech": "<what the player says, or empty string>"}.\n'
-            "They must respond concretely to the scene below and differ in intent. Never resolve their outcome.\n"
-            "Use only facts present below. Never invent a name, a backstory or an event.\n"
-            "Return ONLY the JSON array.\n\n"
-            f"{who}SCENE:\n{narrative_text[-2000:]}"
-        )
+    @staticmethod
+    def _split_suggestions(reply: str) -> tuple[str, list]:
+        marker = re.search(r"(?m)^[ \t]*\[SUGGESTIONS\]", reply)
+        if not marker:
+            return reply, []
         try:
-            raw = await self._narrator._llm.complete(
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=400,
-                reasoning=False,
-            )
-            match = re.search(r"\[.*\]", raw, re.DOTALL)
-            return json.loads(match.group(0)) if match else []
-        except Exception:
-            return []
+            options = json.loads(reply[marker.end():])
+        except ValueError:
+            options = []
+        return reply[:marker.start()].rstrip(), options if isinstance(options, list) else []
 
     @staticmethod
     def _suggestions_event(raw) -> str:
@@ -1184,7 +1167,7 @@ class GameSession:
                 npc_name,
             )
 
-    async def process_action(self, player_input: str, max_tokens: int = 2000) -> AsyncIterator[str]:
+    async def process_action(self, player_input: str, max_tokens: int = 2000, *, suggestions_enabled: bool = True) -> AsyncIterator[str]:
         self._max_tokens = max_tokens
 
         # Ensure player power is evaluated with full context (runs once per campaign)
@@ -1241,10 +1224,10 @@ class GameSession:
         yield f"[MODE]{mode.value}"
 
         if mode == NarrativeMode.COMBAT and self._combat:
-            async for chunk in self._handle_combat(player_input, meta):
+            async for chunk in self._handle_combat(player_input, meta, suggestions_enabled=suggestions_enabled):
                 yield chunk
         else:
-            async for chunk in self._handle_narrative(player_input, mode):
+            async for chunk in self._handle_narrative(player_input, mode, suggestions_enabled=suggestions_enabled):
                 yield chunk
 
         # World reactor and auto-plot run async (fire-and-forget)
@@ -1368,7 +1351,7 @@ class GameSession:
             )
             return prose
 
-    async def _handle_narrative(self, player_input: str, mode: NarrativeMode = NarrativeMode.NARRATIVE, combat_outcome: str = "", combat_opponent_name: str = "", combat_npc_power: int = 5, raw_player_input: str = "") -> AsyncIterator[str]:
+    async def _handle_narrative(self, player_input: str, mode: NarrativeMode = NarrativeMode.NARRATIVE, combat_outcome: str = "", combat_opponent_name: str = "", combat_npc_power: int = 5, raw_player_input: str = "", *, suggestions_enabled: bool = True) -> AsyncIterator[str]:
         # RAG inputs for crystal selection: scene query + active NPC names.
         recent_narrative = self._history[-1]["content"] if self._history else ""
         rag_query = f"{player_input}\n{recent_narrative}"
@@ -1517,6 +1500,18 @@ class GameSession:
                     opening_narrative=self._opening_narrative,
                 )
 
+        if suggestions_enabled:
+            instruction = (
+                "\nAfter the finished prose, on a new line write [SUGGESTIONS] followed by a JSON "
+                'array of three objects with string fields "action" and "speech". Use the scene language. '
+                "Offer distinct next moves grounded in this scene. Write a short third-person action "
+                "and optional dialogue in the player's voice. Leave the outcome open."
+            )
+            if cache_on:
+                zone2 += instruction
+            else:
+                system_prompt += instruction
+
         # Collect full response before sending to frontend (no streaming)
         context_window = self._get_context_window()
         narrator_history = self._open_scene_history()
@@ -1535,6 +1530,8 @@ class GameSession:
         full_response = ""
         async for chunk in _run(player_input, narrator_history):
             full_response += chunk
+
+        full_response, options = self._split_suggestions(full_response)
 
         # Auto-continuation: if the response was truncated mid-sentence,
         # ask the LLM to finish instead of just trimming.
@@ -1559,6 +1556,7 @@ class GameSession:
             continuation = ""
             async for chunk in _run(continuation_prompt, continuation_history):
                 continuation += chunk
+            continuation, options = self._split_suggestions(continuation)
             full_response = self._splice_continuation(full_response, continuation)
 
         # Final cleanup: trim truncation and fix number spacing
@@ -1576,9 +1574,13 @@ class GameSession:
                 self._character_setup_block, permanent_ctx, memory_ctx,
                 story_cards_ctx, inventory_ctx, npc_ctx, journal_ctx,
             ])
+            draft = full_response
             full_response = await self._audit_narrative(
                 full_response, raw_player_input or player_input, world_context=audit_world_context,
             )
+
+            if full_response != draft:
+                options = []  # The draft choices may refer to events the auditor removed.
 
         # Send the clean narrative to frontend (all at once)
         yield full_response
@@ -1595,9 +1597,10 @@ class GameSession:
         if card_image:
             yield card_image
 
-        suggestions = self._suggestions_event(await self._generate_suggestions(clean_response))
-        if suggestions:
-            yield suggestions
+        if suggestions_enabled:
+            suggestions = self._suggestions_event(options)
+            if suggestions:
+                yield suggestions
 
         # Verify NPC seed introduction: check if the NPC name appeared in the response
         self._verify_npc_seed_in_response(clean_response)
@@ -2758,7 +2761,7 @@ class GameSession:
             self._plot_pending_since_turn = self._turn_count
             break
 
-    async def _handle_combat(self, player_input: str, meta: dict) -> AsyncIterator[str]:
+    async def _handle_combat(self, player_input: str, meta: dict, *, suggestions_enabled: bool = True) -> AsyncIterator[str]:
         try:
             griefing = await self._combat.anti_griefing_check(player_input, language=self.language)
             if griefing.rejected:
@@ -2829,6 +2832,7 @@ class GameSession:
                 combat_opponent_name=opponent_name,
                 combat_npc_power=npc_power,
                 raw_player_input=player_input,
+                suggestions_enabled=suggestions_enabled,
             ):
                 yield chunk
 
@@ -2850,7 +2854,7 @@ class GameSession:
                 yield f"[JOURNAL]{json.dumps({'category': combat_entry.category.value, 'summary': combat_entry.summary, 'created_at': combat_entry.created_at})}"
         except Exception:
             logger.warning("Combat engine failed, falling back to narrative handling", exc_info=True)
-            async for chunk in self._handle_narrative(player_input):
+            async for chunk in self._handle_narrative(player_input, suggestions_enabled=suggestions_enabled):
                 yield chunk
 
     def _find_existing_node_id(self, name: str, name_to_id: dict[str, str]) -> str | None:
