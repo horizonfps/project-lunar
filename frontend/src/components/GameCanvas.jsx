@@ -188,6 +188,9 @@ export default function GameCanvas() {
   const [rewinding, setRewinding] = useState(false)
   const [scenarioView, setScenarioView] = useState(null)
   const [regenerating, setRegenerating] = useState(false)
+  const [suggestionsEnabled, setSuggestionsEnabled] = useState(
+    () => localStorage.getItem('lunar.suggestions') !== 'off'
+  )
   const [suggestions, setSuggestions] = useState([])
   const [draft, setDraft] = useState(null)
 
@@ -377,6 +380,7 @@ export default function GameCanvas() {
         appendMessage({ role: 'assistant', content: formatAutoPlotMessage(plot) })
       },
       onImage: setLastMessageImage,
+      suggestionsEnabled,
       onSuggestions: setSuggestions,
       onTruncateClean: (cleanText) => {
         replaceLastAssistantMessage(cleanText)
@@ -633,8 +637,20 @@ export default function GameCanvas() {
         {/* Input Area */}
         <div className="flex-none bg-black/80 backdrop-blur-2xl border-t border-white/5 relative z-20 shadow-[0_-10px_40px_rgba(0,0,0,0.5)]">
           <div className="max-w-4xl mx-auto w-full px-4 md:px-6 pt-3">
+            <button
+              type="button"
+              aria-pressed={suggestionsEnabled}
+              onClick={() => {
+                const enabled = !suggestionsEnabled
+                setSuggestionsEnabled(enabled)
+                localStorage.setItem('lunar.suggestions', enabled ? 'on' : 'off')
+              }}
+              className="mb-2 text-xs text-white/70 hover:text-white"
+            >
+              Suggestions {suggestionsEnabled ? 'on' : 'off'}
+            </button>
             <SuggestionList
-              suggestions={suggestions}
+              suggestions={suggestionsEnabled ? suggestions : []}
               disabled={isStreaming}
               onSend={(input) => { setSuggestions([]); handleAction(input) }}
               onEdit={(input) => { setSuggestions([]); setDraft({ text: input, at: Date.now() }) }}

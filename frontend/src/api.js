@@ -90,6 +90,7 @@ export function streamAction({
   onPlotAuto,
   onInventory,
   onImage,
+  suggestionsEnabled,
   onSuggestions,
   onTruncateClean,
   onUsage,
@@ -111,6 +112,7 @@ export function streamAction({
       model: model || 'deepseek-v4-flash',
       temperature: temperature ?? 0.85,
       combat_enabled: combatEnabled,
+      suggestions_enabled: suggestionsEnabled,
     }),
   })
     .then(async (res) => {

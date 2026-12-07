@@ -270,6 +270,7 @@ class PlayerActionRequest(BaseModel):
     provider: str = Field(default="deepseek", max_length=20)
     model: str = Field(default="deepseek-v4-flash", max_length=64)
     temperature: float = Field(default=0.85, ge=0.0, le=2.0)
+    suggestions_enabled: bool = True
     combat_enabled: bool | None = None
 
 
@@ -353,7 +354,9 @@ async def player_action(req: PlayerActionRequest):
 
     async def event_stream():
         reset_call_log()
-        async for chunk in session.process_action(req.action, max_tokens=req.max_tokens):
+        async for chunk in session.process_action(
+            req.action, max_tokens=req.max_tokens, suggestions_enabled=req.suggestions_enabled,
+        ):
             # SSE requires each data line to be prefixed with "data:".
             # This preserves paragraph breaks/newlines in streamed prose.
             text = str(chunk).replace("\r\n", "\n").replace("\r", "\n")
